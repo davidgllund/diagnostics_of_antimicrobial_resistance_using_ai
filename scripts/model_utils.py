@@ -45,7 +45,8 @@ def load_previous_training_state(model_folder, amr_prediction_model, n_epochs, r
         if rank == 0:
             print(msg)
 
-    defaults = dict(start_epoch=0, min_val_loss=float('inf'), avg_batch_time=0.0, total_elapsed_time=0.0, processed_batches=0)
+    defaults = dict(start_epoch=0, min_val_loss=float('inf'), avg_batch_time=0.0, total_elapsed_time=0.0,
+                     processed_batches=0)
 
     model_path = os.path.join(model_folder, 'amr_prediction_model.torch')
     state_path = os.path.join(model_folder, 'training_state.pkl')
@@ -64,6 +65,9 @@ def load_previous_training_state(model_folder, amr_prediction_model, n_epochs, r
     else:
         log('No previous model found, starting from random init')
 
+    # training_state.pkl only carries timing/progress bookkeeping (ETA display, resumed
+    # batch counters) that isn't reconstructable from the tsv logs. Epoch/loss/early-stopping
+    # state all come from a single read of the tsv logs below, which is the source of truth.
     pkl_state = {}
     if os.path.exists(state_path):
         try:
@@ -77,19 +81,20 @@ def load_previous_training_state(model_folder, amr_prediction_model, n_epochs, r
     if os.path.exists(train_log) and os.path.exists(val_log):
         try:
             df_train_log = pl.read_csv(train_log, separator='\t')
-            df_val_log = pl.read_csv(val_log, separator='\t')
+            df_val_log = pl.read_csv(val_log, separator='\t').sort('epoch')
 
             if not df_train_log.is_empty() and not df_val_log.is_empty():
                 last_epoch = int(min(df_train_log['epoch'].max(), df_val_log['epoch'].max()))
                 start_epoch = last_epoch + 1
 
-            if start_epoch >= n_epochs:
-                log(f'Training already completed ({start_epoch} epochs logged, n_epochs={n_epochs}).')
-                start_epoch = n_epochs
+                min_val_loss = min(df_val_log['avg_loss'].to_list())
 
-            min_val_loss = float(df_val_log['avg_loss'].min())
-            tsv_state = dict(start_epoch=start_epoch, min_val_loss=min_val_loss)
-            log(f'Resuming from epoch {start_epoch} (min val loss so far: {min_val_loss:.4f}).')
+                if start_epoch >= n_epochs:
+                    log(f'Training already completed ({start_epoch} epochs logged, n_epochs={n_epochs}).')
+                    start_epoch = n_epochs
+
+                tsv_state = dict(start_epoch=start_epoch, min_val_loss=min_val_loss)
+                log(f'Resuming from epoch {start_epoch} (min val loss so far: {min_val_loss:.4f}).')
         except Exception as e:
              log(f'Warning: Failed to read log files: {e}')
     else:
@@ -111,10 +116,24 @@ def start_optimizer_loss(config, amr_prediction_model, rank=0):
 
     criterion = {}
     for ab in antibiotics:
-        criterion[ab] = nn.CrossEntropyLoss(reduction='none', label_smoothing=0.1)
+        criterion[ab] = nn.CrossEntropyLoss(reduction='none')
 
-    optimizer = optim.AdamW(params=amr_prediction_model.parameters(), lr=train_cfg['learning_rate'], weight_decay=0.01)
-    
+    decay_params, no_decay_params = [], []
+    for name, param in amr_prediction_model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if param.ndim == 1 or 'bias' in name or 'layer_norm' in name.lower() or 'LayerNorm' in name:
+            no_decay_params.append(param)
+        else:
+            decay_params.append(param)
+
+    param_groups = [
+        {'params': decay_params, 'weight_decay': 0.01},
+        {'params': no_decay_params, 'weight_decay': 0.0},
+    ]
+
+    optimizer = optim.AdamW(params=param_groups, lr=train_cfg['learning_rate'])
+
     return criterion, optimizer
 
 

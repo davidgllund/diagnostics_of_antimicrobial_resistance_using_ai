@@ -13,6 +13,7 @@ class TransformerEncoder(nn.Module):
         self.pad_idx = pad_id
         self.embedding_size = embedding_size
 
+        # Must match the year/month/age fields ABTextDataset.__getitem__ prepends to each sequence.
         n_continuous = 3
 
         # Create custom config for transformer

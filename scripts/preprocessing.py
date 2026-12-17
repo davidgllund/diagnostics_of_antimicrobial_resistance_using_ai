@@ -92,13 +92,20 @@ def format_dataset(df, antibiotic_map, species_map, sample_map):
     df = df.rename({
         'provtagnings_datum': 'date',
         'labb_kod': 'lab_id',
-        'patient_kon': 'gender',
+        'patient_kon': 'sex',
         'patient_alder': 'age',
         'id': 'isolate_id'
     })
     return df.select([
-        'date', 'lab_id', 'specimen', 'gender', 'age', 'isolate_id', 'pathogen', 'antibiotic', 'sir'
+        'date', 'lab_id', 'specimen', 'sex', 'age', 'isolate_id', 'pathogen', 'antibiotic', 'sir'
     ])
+
+
+def filter_rare_specimens(df, min_isolates=1000):
+    top_specimens = (
+        df.select(['lab_id', 'isolate_id', 'specimen']).unique().group_by('specimen').len().filter(pl.col('len') >= min_isolates)
+    )
+    return df.join(top_specimens.select('specimen'), on='specimen', how='inner')
 
 
 def filter_ab_sp_combinations(df, antibiotic_class_map):
@@ -170,6 +177,10 @@ def main():
 
     print('Formatting dataset...')
     svebar = format_dataset(svebar, antibiotic_map, species_map, sample_map)
+    print(f'  -> {svebar.height} rows remaining')
+
+    print('Filtering rare specimen types...')
+    svebar = filter_rare_specimens(svebar)
     print(f'  -> {svebar.height} rows remaining')
 
     print('Filtering antibiotic/species combinations...')

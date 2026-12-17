@@ -15,8 +15,6 @@ from transformers import get_cosine_schedule_with_warmup
 from dire.aux_utils import ABTextDataset, expand_samples, to_device, append_df_to_tsv, update_ema, print_progress
 from dire.model_utils import create_model, load_previous_training_state, start_optimizer_loss, save_model
 
-N_CONTINUOUS_FEATURES = 3 
-
 def parse_args(argv):
     parser = argparse.ArgumentParser(description='Train transformer model for AST prediction.')
     parser.add_argument('--config', '-c', required=True, help='Config file name.')
@@ -24,39 +22,9 @@ def parse_args(argv):
     return parser.parse_args(argv)
 
 
-def _antibiotic_class_regularization(prob_matrix, mask_matrix, lambda_reg, device):
-    counts = mask_matrix.sum(dim=1)
-    valid_rows = counts >= 2
-    if not valid_rows.any():
-        return torch.tensor(0.0, device=device)
-
-    row_mean = (prob_matrix * mask_matrix).sum(dim=1) / counts.clamp(min=1)
-    deviations = (prob_matrix - row_mean.unsqueeze(1)) ** 2 * mask_matrix
-    per_row_loss = deviations.sum(dim=1) / counts.clamp(min=1)
-
-    return lambda_reg * per_row_loss[valid_rows].mean()
-
-
-def _extract_sr_probs(logits):
-    probs = torch.softmax(logits, dim=1)
-    if logits.size(1) == 3:
-        sr_probs = probs[:, [0, 2]]
-    else:
-        sr_probs = probs[:, [0, 1]]
-    return sr_probs / sr_probs.sum(dim=1, keepdim=True).clamp(min=1e-7)
-
-
-def _compute_loss(logits_list, y_pos, y_resp, criterion, train, config, antibiotics, species, device, epoch_idx):
+def _compute_loss(logits_list, y_pos, y_resp, criterion, antibiotics):
     ab_losses = []
     n_total = 0
-
-    class_members = {} 
-
-    lambda_class = config['train'].get('lambda_class_reg', 0.0)
-
-    ab_to_class_name = config['vocab'].get('ab_class', {})
-    unique_classes = sorted(set(ab_to_class_name.values()))
-    class_name_to_id = {name: i for i, name in enumerate(unique_classes)}
 
     for ab_idx, (ab_name, logits_ab) in enumerate(zip(antibiotics, logits_list)):
         mask = y_pos[:, ab_idx] == 1
@@ -70,63 +38,15 @@ def _compute_loss(logits_list, y_pos, y_resp, criterion, train, config, antibiot
         ab_losses.append(per_sample_loss.mean())
         n_total += targets.numel()
 
-        if not train:
-            continue
-
-        if lambda_class > 0:
-            class_name = ab_to_class_name.get(ab_name)
-            if class_name:
-                class_id = class_name_to_id[class_name]
-                r_prob_full = _extract_sr_probs(logits_ab)[:, 1]
-                class_members.setdefault(class_id, []).append((r_prob_full, mask.float()))
-
     if not ab_losses:
         return None, None
 
     ce_loss = torch.stack(ab_losses).mean()
-
-    if not train:
-        return ce_loss, ce_loss.item()
-
-    reg_loss_class = torch.tensor(0.0, device=device)
-    if lambda_class > 0 and class_members:
-        class_losses = []
-        for members in class_members.values():
-            if len(members) < 2:
-                continue
-            prob_matrix = torch.stack([m[0] for m in members], dim=1)
-            mask_matrix = torch.stack([m[1] for m in members], dim=1)
-            class_losses.append(_antibiotic_class_regularization(prob_matrix, mask_matrix, lambda_class, device))
-        if class_losses:
-            reg_loss_class = torch.stack(class_losses).mean()
-
-    total_loss = ce_loss + reg_loss_class
-    return total_loss, ce_loss.item()
+    return ce_loss, ce_loss.item()
 
 
-def _recover_es_count(val_perf_path, min_delta):
-    """Replay the early-stopping patience logic over the logged validation losses so
-    that resuming a run doesn't lose track of how many non-improving epochs preceded it
-    (and so `es_count` is always defined, even on the first epoch after a resume)."""
-    if not os.path.exists(val_perf_path):
-        return 0
-
-    df_val_log = pl.read_csv(val_perf_path, separator='\t')
-    if df_val_log.is_empty():
-        return 0
-
-    best = float('inf')
-    es_count = 0
-    for loss in df_val_log.sort('epoch')['avg_loss'].to_list():
-        if loss < best - min_delta:
-            best = loss
-            es_count = 0
-        else:
-            es_count += 1
-    return es_count
-
-
-def forward_epoch(df, config, amr_prediction_model, criterion, optimizer, scheduler, epoch_idx, device, vocab, pad_id, train=True):
+def forward_epoch(df, config, amr_prediction_model, criterion, optimizer, scheduler, epoch_idx, device, vocab, pad_id,
+                   train=True):
     model_cfg = config['model']
     data_cfg = config['train'] if train else config['test']
 
@@ -141,8 +61,6 @@ def forward_epoch(df, config, amr_prediction_model, criterion, optimizer, schedu
     pin_memory = torch.cuda.is_available()
     persistent_workers = num_workers > 0
 
-    # Validation always re-samples the same context/target split (fixed seed) so that
-    # val_loss changes reflect model improvement, not a different random split each epoch.
     sample_seed = epoch_idx if train else 0
     x, y = expand_samples(df, n_metadata, sample_seed, 6, train)
 
@@ -160,13 +78,13 @@ def forward_epoch(df, config, amr_prediction_model, criterion, optimizer, schedu
 
     for _, batch in enumerate(dataloader):
         start_time = time.time()
-        token_ids, year, month, age, species_batch, _, _, _, _, y_resp, y_pos = to_device(batch, device)
+        token_ids, year, month, age, _, _, _, _, _, y_resp, y_pos = to_device(batch, device)
         
         attention_mask = (token_ids != pad_id).long()
 
         with torch.set_grad_enabled(train):
             logits_list = amr_prediction_model(token_ids, year, month, age, attention_mask)
-            loss, ce_loss_value = _compute_loss(logits_list, y_pos, y_resp, criterion, train, config, antibiotics, species_batch, device, epoch_idx)
+            loss, ce_loss_value = _compute_loss(logits_list, y_pos, y_resp, criterion, antibiotics)
 
             if loss is None:
                 continue
@@ -252,10 +170,6 @@ def main():
     train_perf_path = os.path.join(arguments.folder, 'avg_train_performance.tsv')
     val_perf_path = os.path.join(arguments.folder, 'avg_val_performance.tsv')
 
-    early_stopping_patience = config['train'].get('early_stopping_patience', 10)
-    early_stopping_min_delta = config['train'].get('early_stopping_min_delta', 0.0)
-    es_count = _recover_es_count(val_perf_path, early_stopping_min_delta)
-
     bs_train = config['train']['batch_size']
     bs_val = config['test']['batch_size']
     n_metadata = config['train']['n_metadata']
@@ -282,7 +196,7 @@ def main():
         epoch_start = time.time()
 
         train_loss, train_acc, train_time, train_batch_count = forward_epoch(
-            df_train, config, amr_prediction_model, criterion, 
+            df_train, config, amr_prediction_model, criterion,
             optimizer, scheduler, epoch, device, vocab, pad_id, train=True
         )
 
@@ -305,7 +219,7 @@ def main():
         append_df_to_tsv(train_perf_path, avg_train_results)
 
         val_loss, val_acc, _, val_batch_count = forward_epoch(
-            df_val, config, amr_prediction_model, criterion, 
+            df_val, config, amr_prediction_model, criterion,
             optimizer, None, epoch, device, vocab, pad_id, train=False
         )
 
@@ -326,20 +240,11 @@ def main():
         append_df_to_tsv(val_perf_path, avg_val_results)
         print()
 
-        if val_loss < min_val_loss - early_stopping_min_delta:
+        if val_loss < min_val_loss:
             min_val_loss = val_loss
             save_model(os.path.join(arguments.folder, 'amr_prediction_model.torch'), amr_prediction_model)
-            es_count = 0
-        else:
-            es_count += 1
-
-        if es_count >= early_stopping_patience:
-            print(f'Validation loss has not improved by more than {early_stopping_min_delta} for '
-                  f'{early_stopping_patience} epochs. Early stopping triggered.')
-            break
 
         state = {
-            'epoch': epoch,
             'avg_batch_time': ema_batch_time,
             'total_elapsed_time': time.time() - epoch_start,
             'processed_batches': processed_batches_global,

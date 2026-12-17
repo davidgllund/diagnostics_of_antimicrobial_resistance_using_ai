@@ -53,7 +53,7 @@ def format_data(df):
             'month': row_map['month'],
             'age': row_map['age'],
             'lab_id': row_map['lab_id'],
-            'gender': row_map['gender'],
+            'sex': row_map['sex'],
             'pathogen': row_map['pathogen'],
             'specimen': row_map['specimen'],
             'antibiotic': group['antibiotic'].to_list(),
@@ -61,7 +61,7 @@ def format_data(df):
         }
         ast_items = [f"{ab}_{res}" for ab, res in zip(record['antibiotic'], record['sir'])]
         sentence = ' '.join(map(str, [record['year'], record['month'], record['age'],
-            record['lab_id'], record['gender'], record['pathogen'], 
+            record['lab_id'], record['sex'], record['pathogen'], 
             record['specimen'], *format_ast(pl.Series(ast_items))
         ]))
         rows.append(sentence)

@@ -9,10 +9,9 @@ import yaml
 
 from sys import argv
 from sklearn.metrics import roc_curve
+from tqdm import tqdm
 from dire.model_utils import load_previous_training_state, create_model
 from dire.aux_utils import ABTextDataset, expand_samples_eval, to_device
-
-N_CONTINUOUS_FEATURES = 3 
 
 def parse_args(argv):
     parser = argparse.ArgumentParser(description='')
@@ -24,70 +23,74 @@ def parse_args(argv):
     return arguments
 
 
-def compute_classification_thresholds(df, config):
+def _antibiotic_y_true(ab, truths, outputs_per_antibiotic):
+    if outputs_per_antibiotic[ab] == 2:
+        return np.array([0 if t == 'S' else 1 for t in truths], dtype=int)
+    return np.array([0 if t in ('S', 'I') else 1 for t in truths], dtype=int)
+
+
+def _roc_optimal_threshold(y_true, y_score):
+    if y_true.size == 0 or len(np.unique(y_true)) < 2:
+        return None
+
+    fpr, tpr, thr = roc_curve(y_true, y_score)
+    dist = np.sqrt((1 - tpr)**2 + fpr**2)
+
+    finite = np.isfinite(dist) & np.isfinite(thr)
+    if not finite.any():
+        return None
+
+    return float(thr[finite][np.argmin(dist[finite])])
+
+
+def compute_classification_thresholds(df, config, min_samples=20):
     outputs_per_antibiotic = config['model']['n_outputs_per_antibiotic']
+
+    def threshold_for(ab, g):
+        y_true = _antibiotic_y_true(ab, g['true'].to_list(), outputs_per_antibiotic)
+        y_score = np.array(g['pR'].to_list(), dtype=float)
+        return _roc_optimal_threshold(y_true, y_score)
+
+    # Fallback: pooled across panel size, per (antibiotic, species).
+    sp_fallback = {}
+    for (ab, sp), g in df.group_by(['antibiotic', 'species']):
+        best = threshold_for(ab, g)
+        if best is not None:
+            sp_fallback[(ab, sp)] = best
+
+    # Finest grain: per (antibiotic, species, n_ast_results), only trusted
+    # once there are enough data points to make the ROC estimate meaningful.
     thresholds = {}
+    for (ab, sp, n_ast), g in df.group_by(['antibiotic', 'species', 'n_ast_results']):
+        best = threshold_for(ab, g) if g.height >= min_samples else None
 
-    # iterate unique (antibiotic, species, n_ast_results) combinations
-    groups = df.select(['antibiotic', 'species', 'n_ast_results']).unique()
-    for ab, sp, n_ast in groups.iter_rows():
-        sub = df.filter(
-            (pl.col('antibiotic') == ab) &
-            (pl.col('species') == sp) &
-            (pl.col('n_ast_results') == n_ast)
-        )
+        if best is None:
+            best = sp_fallback.get((ab, sp))
+        if best is None:
+            best = 0.5
 
-        if sub.height == 0:
-            continue
-
-        n_outputs = outputs_per_antibiotic[ab]
-        y_score = np.array(sub['pR'].to_list(), dtype=float)
-        truths = sub['true'].to_list()
-
-        if n_outputs == 2:
-            y_true = np.array([0 if t == 'S' else 1 for t in truths], dtype=int)
-        else:
-            y_true = np.array([0 if t in ('S', 'I') else 1 for t in truths], dtype=int)
-
-        if y_true.size == 0:
-            continue
-
-        fpr, tpr, thr = roc_curve(y_true, y_score)
-        dist = np.sqrt((1 - tpr)**2 + fpr**2)
-        best_point = thr[np.argmin(dist)]
-        thresholds[(ab, sp, n_ast)] = best_point
+        thresholds[(ab, sp, n_ast)] = best
 
     return thresholds
 
 
-def predict_ast_results(df, config, amr_prediction_model, device, vocab, pad_id, thresholds=None):
-    model_cfg = config['model']
-    data_cfg = config['test']
+def predict_batches(dataloader, amr_prediction_model, config, antibiotics, device, pad_id, thresholds=None,
+                    extra_fields=None):
+    """Run inference over `dataloader`, returning one dict per (sample, tested antibiotic).
 
-    max_n_tokens = model_cfg['max_n_tokens']
-    batch_size = data_cfg['batch_size'] 
-    n_metadata = config['train']['n_metadata']
-    encode_response = model_cfg['encode_response']
-
-    antibiotics = list(dict.fromkeys(k.split('_')[0] for k in encode_response))
-
-    num_workers = min(4, os.cpu_count() or 1)
-    pin_memory = torch.cuda.is_available()
-    persistent_workers = num_workers > 0
-
-    x, y = expand_samples_eval(df, config, n_metadata, 0, 6)
-
-    dataset = ABTextDataset(x, y, vocab, antibiotics, max_n_tokens, encode_response)
-    dataloader = torch.utils.data.DataLoader(dataset, batch_size, shuffle=False, num_workers=num_workers,
-                                             pin_memory=pin_memory, persistent_workers=persistent_workers)
-
+    Shared by predict_ast_results (random/class-based eval sampling) and
+    evaluate_standard_panels.py's panel-specific sampling, which build different
+    x/y data but need identical per-batch prediction/thresholding logic.
+    `extra_fields`, if given, is merged into every row (e.g. a fixed 'predictors' column).
+    """
     amr_prediction_model.eval()
+    n_outputs_per_antibiotic = config['model']['n_outputs_per_antibiotic']
 
     rows = []
 
     with torch.no_grad():
-        for batch in dataloader:
-            token_ids, year, month, age, species_batch, sample_type_batch, gender_batch, lab_batch, x_pos, y_resp, y_pos = to_device(batch, device)
+        for batch in tqdm(dataloader):
+            token_ids, year, month, age, species_batch, sample_type_batch, sex_batch, lab_batch, x_pos, y_resp, y_pos = to_device(batch, device)
 
             attention_mask = (token_ids != pad_id).long()
             logits_list = amr_prediction_model(token_ids, year, month, age, attention_mask)
@@ -104,12 +107,12 @@ def predict_ast_results(df, config, amr_prediction_model, device, vocab, pad_id,
                 sample_indices = mask.nonzero(as_tuple=False).squeeze(1)
                 batch_species_flat = [species_batch[i] for i in sample_indices]
                 batch_sample_type_flat = [sample_type_batch[i] for i in sample_indices]
-                batch_gender_flat = [gender_batch[i] for i in sample_indices]
+                batch_sex_flat = [sex_batch[i] for i in sample_indices]
                 batch_age_flat = [age[i].cpu().item() for i in sample_indices]
                 batch_lab_flat = [lab_batch[i] for i in sample_indices]
                 batch_n_ast_flat = [int(x_pos[i].sum().cpu()) for i in sample_indices]
 
-                n_outputs = config['model']['n_outputs_per_antibiotic'][antibiotics[ab_idx]]
+                n_outputs = n_outputs_per_antibiotic[antibiotics[ab_idx]]
 
                 if n_outputs == 2:
                     pS = softmax[:, 0]
@@ -143,10 +146,10 @@ def predict_ast_results(df, config, amr_prediction_model, device, vocab, pad_id,
                         preds = np.where((preds == 0) & (preds_max == 1), 1, preds)
 
                 for i in range(len(batch_species_flat)):
-                    rows.append({
+                    row = {
                         'lab': batch_lab_flat[i],
                         'age': batch_age_flat[i],
-                        'gender': batch_gender_flat[i],
+                        'sex': batch_sex_flat[i],
                         'species': batch_species_flat[i],
                         'antibiotic': antibiotics[ab_idx],
                         'sample_type': batch_sample_type_flat[i],
@@ -156,16 +159,17 @@ def predict_ast_results(df, config, amr_prediction_model, device, vocab, pad_id,
                         'pS': float(pS[i].item()),
                         'pI': float(pI[i].item()),
                         'pR': float(pR[i].item()),
-                    })
+                    }
+                    if extra_fields:
+                        row.update(extra_fields)
+                    rows.append(row)
 
-    if not rows:
-        return pl.DataFrame({
-            'lab': [], 'age': [], 'gender': [], 'species': [], 'antibiotic': [],
-            'sample_type': [], 'n_ast_results': [], 'true': [], 'pred': [],
-            'pS': [], 'pI': [], 'pR': []
-        })
+    return rows
 
-    results_df = pl.DataFrame(rows)
+
+def label_phenotypes(results_df, config):
+    """Map numeric true/pred class codes to phenotype letters (S/I/R), per antibiotic
+    (the number of classes - 2 vs 3 - depends on the antibiotic)."""
     n_outputs_per_antibiotic = config['model']['n_outputs_per_antibiotic']
     for abx, n_cls in n_outputs_per_antibiotic.items():
         mapping = {0: 'S', 1: 'R'} if n_cls == 2 else {0: 'S', 1: 'I', 2: 'R'}
@@ -180,62 +184,131 @@ def predict_ast_results(df, config, amr_prediction_model, device, vocab, pad_id,
     return results_df
 
 
-def conformal_prediction(cal_results, eval_results, config):
-    cal_results = cal_results.clone()
-    results_out = eval_results.clone()
-    n_outputs_per_antibiotic = config['model']['n_outputs_per_antibiotic']
+def predict_ast_results(df, config, amr_prediction_model, device, vocab, pad_id, thresholds=None):
+    model_cfg = config['model']
+    data_cfg = config['test']
 
+    max_n_tokens = model_cfg['max_n_tokens']
+    batch_size = data_cfg['batch_size']
+    n_metadata = config['train']['n_metadata']
+    encode_response = model_cfg['encode_response']
+
+    antibiotics = list(dict.fromkeys(k.split('_')[0] for k in encode_response))
+
+    num_workers = min(4, os.cpu_count() or 1)
+    pin_memory = torch.cuda.is_available()
+    persistent_workers = num_workers > 0
+
+    x, y = expand_samples_eval(df, config, n_metadata, 0, 6)
+
+    dataset = ABTextDataset(x, y, vocab, antibiotics, max_n_tokens, encode_response)
+    dataloader = torch.utils.data.DataLoader(dataset, batch_size, shuffle=False, num_workers=num_workers,
+                                             pin_memory=pin_memory, persistent_workers=persistent_workers)
+
+    rows = predict_batches(dataloader, amr_prediction_model, config, antibiotics, device, pad_id, thresholds)
+
+    if not rows:
+        return pl.DataFrame({
+            'lab': [], 'age': [], 'sex': [], 'species': [], 'antibiotic': [],
+            'sample_type': [], 'n_ast_results': [], 'true': [], 'pred': [],
+            'pS': [], 'pI': [], 'pR': []
+        })
+
+    return label_phenotypes(pl.DataFrame(rows), config)
+
+
+def _conformal_labels(ab, n_outputs_per_antibiotic):
+    return ['S', 'R'] if n_outputs_per_antibiotic[ab] == 2 else ['S', 'I', 'R']
+
+
+def compute_q_hats(cal_results, config, alpha=0.05, min_samples=100):
+    """Per (antibiotic, species, n_ast_results, phenotype) split-conformal nonconformity
+    quantiles, estimated from a calibration set at confidence level 1 - alpha.
+
+    Nonconformity scores shift substantially with n_ast_results (more revealed context
+    -> sharper, lower-nonconformity predictions), so pooling across it (as the original
+    evaluate_model.py does) risks under-covering low-context predictions and producing
+    needlessly large prediction sets for high-context ones. The fine-grained group is
+    only trusted once it has at least min_samples calibration points *for that specific
+    label* (not just the (ab, sp, n_ast) group overall, since that's the sample size the
+    quantile itself is estimated from); otherwise this falls back to the (antibiotic,
+    species, phenotype) q_hat pooled across n_ast_results -- i.e. exactly what
+    evaluate_model.py already computes -- mirroring compute_classification_thresholds's
+    sp_fallback pattern.
+    """
     cal_results = cal_results.with_columns(
         (1.0 - pl.col('pS')).alias('nonconf_S'),
         (1.0 - pl.col('pI')).alias('nonconf_I'),
         (1.0 - pl.col('pR')).alias('nonconf_R'),
     )
+    n_outputs_per_antibiotic = config['model']['n_outputs_per_antibiotic']
 
-    alpha = 1 - 0.95
-    q_hats = {}
+    def quantile_for(label_group, lbl):
+        vals = label_group.get_column(f'nonconf_{lbl}').sort().to_list()
+        n = len(vals)
+        if n == 0:
+            return None
 
+        k = int(np.ceil((n + 1) * (1 - alpha)))
+        k = min(max(k, 1), n)
+        return float(vals[k - 1])
+
+    # Fallback: pooled across panel size (n_ast_results), per (antibiotic, species, label).
+    sp_fallback = {}
     for (abx, sp), g in cal_results.group_by(['antibiotic', 'species']):
-        if n_outputs_per_antibiotic[abx] == 2:
-            labels = ['S', 'R']
-        else:
-            labels = ['S', 'I', 'R']
+        for lbl in _conformal_labels(abx, n_outputs_per_antibiotic):
+            q = quantile_for(g.filter(pl.col('true') == lbl), lbl)
+            if q is not None:
+                sp_fallback[(abx, sp, lbl)] = q
 
-        for lbl in labels:
-            vals = g.filter(pl.col('true') == lbl).get_column(f'nonconf_{lbl}').sort().to_list()
-            n = len(vals)
+    # Finest grain: per (antibiotic, species, n_ast_results, label), only trusted
+    # once there are enough calibration points (for that label) to make the quantile
+    # estimate meaningful.
+    q_hats = {}
+    for (abx, sp, n_ast), g in cal_results.group_by(['antibiotic', 'species', 'n_ast_results']):
+        for lbl in _conformal_labels(abx, n_outputs_per_antibiotic):
+            label_group = g.filter(pl.col('true') == lbl)
+            q = quantile_for(label_group, lbl) if label_group.height >= min_samples else None
 
-            if n == 0:
-                q_hats[(abx, sp, lbl)] = None
-                continue
+            if q is None:
+                q = sp_fallback.get((abx, sp, lbl))
 
-            k = int(np.ceil((n + 1) * (1 - alpha)))
-            k = min(max(k, 1), n)
-            q_hats[(abx, sp, lbl)] = float(vals[k - 1])
+            q_hats[(abx, sp, n_ast, lbl)] = q
+
+    return q_hats
+
+
+def apply_q_hats(results_df, q_hats, config):
+    """Attach a conformal prediction set (and the q_hats used) to each row, given
+    q_hats already computed (by compute_q_hats, possibly from a different dataset/run)."""
+    n_outputs_per_antibiotic = config['model']['n_outputs_per_antibiotic']
 
     conformal_sets = []
     q_used = []
 
-    for row in results_out.iter_rows(named=True):
+    for row in results_df.iter_rows(named=True):
         abx = row['antibiotic']
         sp = row['species']
+        n_ast = row['n_ast_results']
         p = {'S': row['pS'], 'I': row['pI'], 'R': row['pR']}
-
-        if n_outputs_per_antibiotic[abx] == 2:
-            labels = ['S', 'R']
-        else:
-            labels = ['S', 'I', 'R']
+        labels = _conformal_labels(abx, n_outputs_per_antibiotic)
 
         nonconf = {k: 1.0 - v for k, v in p.items()}
-        valid_labels = [lbl for lbl in labels if q_hats.get((abx, sp, lbl)) is not None]
-        pred_set = [lbl for lbl in valid_labels if nonconf[lbl] <= q_hats[(abx, sp, lbl)]]
+        valid_labels = [lbl for lbl in labels if q_hats.get((abx, sp, n_ast, lbl)) is not None]
+        pred_set = [lbl for lbl in valid_labels if nonconf[lbl] <= q_hats[(abx, sp, n_ast, lbl)]]
         conformal_sets.append('/'.join(pred_set) if pred_set else '')
-        q_used.append(tuple(q_hats.get((abx, sp, lbl)) for lbl in labels))
+        q_used.append(tuple(q_hats.get((abx, sp, n_ast, lbl)) for lbl in labels))
 
     q_hat_str = [",".join("" if v is None else str(v) for v in tup) for tup in q_used]
-    results_out = results_out.with_columns(
+    return results_df.with_columns(
         pl.Series('conformal_set', conformal_sets),
         pl.Series('q_hat', q_hat_str),
     )
+
+
+def conformal_prediction(cal_results, eval_results, config):
+    q_hats = compute_q_hats(cal_results.clone(), config)
+    results_out = apply_q_hats(eval_results.clone(), q_hats, config)
     return results_out, q_hats
 
 
@@ -265,21 +338,13 @@ def main():
     amr_prediction_model.to(device)
 
     thresholds_path = os.path.join(arguments.folder, config['model']['thresholds'])
-    if os.path.exists(thresholds_path):
-        try:
-            with open(thresholds_path, 'rb') as f:
-                thresholds = pkl.load(f)
-        except Exception as e:
-            print(f'Warning: Failed to load thresholds from {thresholds_path}: {e}')
-            thresholds = None
-    else:
-        print('Computing classification thresholds...')
-        cal_results_df = predict_ast_results(df_cal, config, amr_prediction_model, device, vocab, pad_id, thresholds=None)
-        thresholds = compute_classification_thresholds(cal_results_df, config)
+    print('Computing classification thresholds...')
+    cal_results_df = predict_ast_results(df_cal, config, amr_prediction_model, device, vocab, pad_id, thresholds=None)
+    thresholds = compute_classification_thresholds(cal_results_df, config)
 
-        with open(thresholds_path, 'wb') as f:
-                pkl.dump(thresholds, f)
-
+    with open(thresholds_path, 'wb') as f:
+            pkl.dump(thresholds, f)
+    
     print('Predicting AST results...')
     cal_results_df = predict_ast_results(df_cal, config, amr_prediction_model, device, vocab, pad_id, thresholds)
     eval_results_df = predict_ast_results(df_eval, config, amr_prediction_model, device, vocab, pad_id, thresholds)

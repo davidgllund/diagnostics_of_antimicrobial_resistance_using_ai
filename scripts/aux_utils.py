@@ -198,10 +198,10 @@ def expand_samples_eval(dataset, config, n_metadata, seed, max_predictor_antibio
             predictor_set = set(selected_antibiotics)
             response = [abx for abx in antibiotics if abx not in predictor_set]
             
-            if local_rng.random() < 0.25:
-                extracted, remaining = separate_duplicate_class(response, [config['vocab']['ab_class'][x.split('_')[0]] for x in response])
-                selected_antibiotics = [*selected_antibiotics, *extracted]
-                response = remaining
+            #if local_rng.random() < 0.25:
+            #    extracted, remaining = separate_duplicate_class(response, [config['vocab']['ab_class'][x.split('_')[0]] for x in response])
+            #    selected_antibiotics = [*selected_antibiotics, *extracted]
+            #    response = remaining
 
             if len(selected_antibiotics) > max_predictor_antibiotics:
                 selected_antibiotics = [
