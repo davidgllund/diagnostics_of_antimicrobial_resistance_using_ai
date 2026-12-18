@@ -78,13 +78,10 @@ class AntibioticClassifier(nn.Module):
     def __init__(self, embedding_size, hidden_size, n_outputs, layer_norm_eps, antibiotic):
         super().__init__()
 
-        self.antibiotic = antibiotic
-
-        n_sampling_time_data = 2
-        input_size = embedding_size + n_sampling_time_data 
+        self.antibiotic = antibiotic 
 
         self.classification_head = nn.Sequential(
-            nn.Linear(input_size, hidden_size),
+            nn.Linear(embedding_size, hidden_size),
             nn.ReLU(),
             nn.Dropout(0.1),
             nn.LayerNorm(hidden_size, eps=layer_norm_eps),
@@ -123,20 +120,18 @@ class AMRPredictionModel(nn.Module):
         ])
     
     def forward(self, token_ids, year, month, age, attention_mask):
-        encoded = self.encoder(token_ids, year, month, age, attention_mask)
-        cls_representation = encoded[:, 3, :] 
+        # Normalize continuous variables
+        year_norm = (year - 2015.0) / 10.0
+        month_norm = month / 12.0
+        age_norm = age / 100.0
 
-        sampling_time_data = torch.cat([
-            (year - 2015) / 10.0, 
-            month / 12.0 
-        ], dim=1)
+        encoded = self.encoder(token_ids, year_norm, month_norm, age_norm, attention_mask)
+        cls_representation = encoded[:, 3, :]
 
         logits_list = []
 
         for classifier in self.classifiers:
-            cls_input = torch.cat([cls_representation, sampling_time_data], dim=1)
-            logits = classifier(cls_input)
-
+            logits = classifier(cls_representation)
             logits_list.append(logits)
 
         return logits_list
