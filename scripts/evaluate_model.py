@@ -136,14 +136,19 @@ def predict_batches(dataloader, amr_prediction_model, config, antibiotics, devic
                     if thresholds is None:
                         preds = torch.argmax(softmax, dim=1).cpu().numpy()
                     else:
-                        softmax_np = softmax[:, 2].cpu().numpy()
-                        preds_max = torch.argmax(softmax, dim=1).cpu().numpy()
+                        pR_np = pR.cpu().numpy()
+                        pI_np = pI.cpu().numpy()
+                        pS_np = pS.cpu().numpy()
                         threshold_vals = np.array([
                             thresholds.get((antibiotics[ab_idx], sp, n_ast), 0.5)
                             for sp, n_ast in zip(batch_species_flat, batch_n_ast_flat)
                         ])
-                        preds = np.where(softmax_np >= threshold_vals, 2, 0)
-                        preds = np.where((preds == 0) & (preds_max == 1), 1, preds)
+                        preds = np.where(pR_np >= threshold_vals, 2, 0)
+                        # Once R is ruled out by the threshold, decide S vs I by directly
+                        # comparing the two survivors -- not by falling back to the raw,
+                        # R-inclusive argmax, which can disagree with pI vs pS whenever pR
+                        # was the largest raw probability but still lost the threshold check.
+                        preds = np.where((preds == 0) & (pI_np > pS_np), 1, preds)
 
                 for i in range(len(batch_species_flat)):
                     row = {
